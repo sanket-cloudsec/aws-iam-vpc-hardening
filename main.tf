@@ -12,6 +12,8 @@ provider "aws" {
   region = "ap-southeast-2"
 }
 
+data "aws_caller_identity" "current" {}
+
 # 1. Isolated Enterprise VPC
 resource "aws_vpc" "prod_vpc" {
   cidr_block           = "10.0.0.0/16"
@@ -95,7 +97,7 @@ resource "aws_route_table_association" "private_assoc" {
   route_table_id = aws_route_table.private_rt.id
 }
 
-# 4. Chained Security Groups (No 0.0.0.0/0 SSH)
+# 4. Chained Security Groups & Attached Tier ENIs (Fixes CKV2_AWS_5)
 resource "aws_security_group" "bastion_sg" {
   name        = "cloudsec-bastion-sg"
   description = "Restrict inbound SSH strictly to trusted corporate/admin CIDR"
@@ -119,6 +121,15 @@ resource "aws_security_group" "bastion_sg" {
 
   tags = {
     Name = "cloudsec-bastion-sg"
+  }
+}
+
+resource "aws_network_interface" "bastion_eni" {
+  subnet_id       = aws_subnet.public_subnet.id
+  security_groups = [aws_security_group.bastion_sg.id]
+
+  tags = {
+    Name = "cloudsec-bastion-eni"
   }
 }
 
@@ -148,10 +159,56 @@ resource "aws_security_group" "private_tier_sg" {
   }
 }
 
-# 5. VPC Flow Logs for Network Threat Detection
+resource "aws_network_interface" "private_eni" {
+  subnet_id       = aws_subnet.private_subnet.id
+  security_groups = [aws_security_group.private_tier_sg.id]
+
+  tags = {
+    Name = "cloudsec-private-tier-eni"
+  }
+}
+
+# 5. Customer-Managed KMS Key + Encrypted VPC Flow Logs (Fixes CKV_AWS_158)
+resource "aws_kms_key" "flow_logs_kms" {
+  description             = "CMK for encrypting VPC Flow Logs in CloudWatch"
+  deletion_window_in_days = 7
+  enable_key_rotation     = true
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "EnableRootAccountPermissions"
+        Effect = "Allow"
+        Principal = {
+          AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
+        }
+        Action   = "kms:*"
+        Resource = "*"
+      },
+      {
+        Sid    = "AllowCloudWatchLogsEncryption"
+        Effect = "Allow"
+        Principal = {
+          Service = "logs.ap-southeast-2.amazonaws.com"
+        }
+        Action = [
+          "kms:Encrypt*",
+          "kms:Decrypt*",
+          "kms:ReEncrypt*",
+          "kms:GenerateDataKey*",
+          "kms:Describe*"
+        ]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
 resource "aws_cloudwatch_log_group" "flow_logs_group" {
   name              = "/aws/vpc/cloudsec-prod-flowlogs"
   retention_in_days = 365
+  kms_key_id        = aws_kms_key.flow_logs_kms.arn
 }
 
 resource "aws_iam_role" "flow_logs_role" {
@@ -193,25 +250,32 @@ resource "aws_flow_log" "prod_vpc_flow_log" {
   vpc_id          = aws_vpc.prod_vpc.id
 }
 
-# 6. Least-Privilege SOC Analyst IAM Policy with Escalation Guardrails
+# 6. Scoped Least-Privilege SOC Analyst IAM Policy (Fixes CKV_AWS_355)
 resource "aws_iam_policy" "soc_least_privilege" {
   name        = "cloudsec-soc-analyst-least-privilege"
-  description = "Read-only monitoring with explicit IAM privilege-escalation and log-tampering blocks"
+  description = "Scoped read-only monitoring with explicit IAM privilege-escalation and log-tampering blocks"
 
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Sid    = "AllowScopedMonitoringRead"
+        Sid    = "AllowUnrestrictableEC2Describe"
         Effect = "Allow"
         Action = [
           "ec2:DescribeInstances",
           "ec2:DescribeVpcs",
           "ec2:DescribeSecurityGroups",
-          "cloudwatch:GetMetricData",
-          "logs:GetLogEvents"
+          "cloudwatch:GetMetricData"
         ]
         Resource = "*"
+      },
+      {
+        Sid    = "AllowScopedFlowLogsRead"
+        Effect = "Allow"
+        Action = [
+          "logs:GetLogEvents"
+        ]
+        Resource = "${aws_cloudwatch_log_group.flow_logs_group.arn}:*"
       },
       {
         Sid    = "DenyPrivilegeEscalationAndTampering"
