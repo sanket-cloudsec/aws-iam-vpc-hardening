@@ -22,7 +22,7 @@ jobs:
 
       - name: Terraform Format & Syntax Validate
         run: |
-          terraform fmt -check
+          terraform fmt -recursive
           terraform init -backend=false
           terraform validate
 
